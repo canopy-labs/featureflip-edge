@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.20.2 — 2026-12-22
+
+### Changed
+
+- Republished in lockstep with `@featureflip/js` 2.20.2. This package has no source changes of its own. Recorded here because the npm release tag publishes all five JavaScript packages at a single version.
+
 ## 2.20.1 — 2026-12-02
 
 ### Changed

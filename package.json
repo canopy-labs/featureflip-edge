@@ -1,6 +1,6 @@
 {
   "name": "@featureflip/edge",
-  "version": "2.20.1",
+  "version": "2.20.2",
   "description": "Cloudflare Workers SDK for Featureflip: local flag evaluation at the edge",
   "keywords": [
     "feature-flags",
@@ -41,14 +41,14 @@
     "test:coverage": "vitest run --coverage"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261123.1",
-    "@microsoft/api-extractor": "^7.60.1",
-    "@types/node": "^26.6.6",
+    "@cloudflare/workers-types": "^5.20261211.1",
+    "@microsoft/api-extractor": "^7.61.0",
+    "@types/node": "^26.6.12",
     "@typescript/typescript6": "^6.0.2",
     "typescript": "^7.0.2",
-    "vite": "^8.3.8",
+    "vite": "^8.4.3",
     "vite-plugin-dts": "^5.1.2",
-    "vitest": "^5.1.1"
+    "vitest": "^5.1.2"
   },
   "engines": {
     "node": ">=20.19.0"
