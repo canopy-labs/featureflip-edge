@@ -46,7 +46,7 @@ Call `load(ctx)` once per request. After it resolves, every variation call is sy
 | --- | --- | --- |
 | `sdkKey` | none (required) | Server SDK key. Sent as `Authorization` and never logged. |
 | `baseUrl` | `https://eval.featureflip.io` | Evaluation API origin. |
-| `ttlSeconds` | `60` | Age after which a copy is refreshed in the background. |
+| `ttlSeconds` | `60` | Age by which a copy is refreshed in the background. |
 | `maxStaleSeconds` | `86400` | Age after which a copy is no longer served at all. |
 | `loadTimeoutMs` | `1000` | How long a load with no cached copy waits for the origin. |
 | `store` | Workers Cache API | Where fetched config is shared between isolates. |
@@ -58,7 +58,9 @@ Call `load(ctx)` once per request. After it resolves, every variation call is sy
 
 Flag changes reach edge traffic within `ttlSeconds` (60 seconds by default). This is not the near-instant push that the server SDKs get over a streaming connection.
 
-A copy older than `ttlSeconds` is still served while a background refresh runs. So after an idle spell, the first request in gets the older copy once, because the refresh it started hasn't finished. A copy older than `maxStaleSeconds` is not served. If a config fetch fails, the SDK backs off for 15 seconds before trying the origin again, and keeps serving any copy it has.
+A copy older than `ttlSeconds` is still served while a background refresh runs. So after an idle spell, the first request in gets the older copy once, because the refresh it started hasn't finished. A refresh takes a fresh copy from the shared cache when another isolate has already stored one, and calls the Evaluation API only when none has. Each isolate refreshes at a random point in the last 10% of `ttlSeconds`, so they don't all call at once. That keeps a low `ttlSeconds`, such as 5 or 10 seconds for a kill switch, from costing one request per isolate each time. When nothing has changed, that call returns a short "not modified" answer instead of the whole config.
+
+A copy older than `maxStaleSeconds` is not served. If a config fetch fails, the SDK backs off for 15 seconds before trying the origin again, and keeps serving any copy it has.
 
 ## Pass `ctx`
 

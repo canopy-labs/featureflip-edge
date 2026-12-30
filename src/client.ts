@@ -42,12 +42,20 @@ export interface EdgeClient {
 const PREFIX = '[featureflip-edge]';
 
 /**
- * How long an in-flight config fetch is joined before it is presumed abandoned.
+ * How long an in-flight config fetch, or the store read before it, is joined
+ * before it is presumed abandoned.
  * In Workers, a fetch begun by a request that has since ended can be cancelled
  * without ever settling; joining it forever would stop this isolate refreshing.
  * 30s is the most `waitUntil` extends a request past its response.
  */
 const STALLED_FETCH_MS = 30_000;
+
+/**
+ * After a background store read stalls, refreshes go straight to the origin for
+ * this long. A custom store that hangs would otherwise stall every refresh in
+ * turn, and the origin would never be asked.
+ */
+const STALLED_STORE_SKIP_MS = 300_000;
 
 /**
  * After a config fetch fails (any error or non-2xx, a malformed body, a stall,
@@ -57,6 +65,15 @@ const STALLED_FETCH_MS = 30_000;
  * (#4067). A success clears it.
  */
 const FAILURE_BACKOFF_MS = 15_000;
+
+/**
+ * Each isolate refreshes a copy at a random point in the last 10% of
+ * `ttlSeconds`. Isolates sharing one copy would otherwise all expire together,
+ * and under steady traffic each would find the store still stale and call the
+ * origin. Spread out, the first one to refresh does it for the rest. Early, not
+ * late, so a config is never older than it would be without the spread.
+ */
+const REFRESH_SPREAD = 0.1;
 
 /**
  * A per-request flush sends only when a batch is full or this long has passed
@@ -90,9 +107,21 @@ const MAX_BATCHES_PER_FLUSH = 5;
 const STALLED_SEND_MS = 30_000;
 
 interface MemoryCopy {
-  data: GetFlagsResponse;
-  /** Epoch ms at which `data` was fetched from the evaluation API. */
+  /**
+   * The config as JSON text. Evaluation hands callers live references into the
+   * parsed config, so a caller that mutates a served object alters `snapshot`.
+   * Renewing or storing that would keep one request's change alive for as long
+   * as 304s arrive, and share it with other isolates. Both parse this instead.
+   */
+  body: string;
+  /** Epoch ms at which `body` was fetched, or last confirmed by a 304. */
   fetchedAt: number;
+  /** Epoch ms at which the request behind `fetchedAt` was sent, for ordering. */
+  requestedAt: number;
+  /** Epoch ms after which a load refreshes this copy (see REFRESH_SPREAD). */
+  refreshAt: number;
+  /** The API's entity tag for `body`, sent as `If-None-Match` on the next fetch. */
+  etag: string | undefined;
   snapshot: EdgeSnapshot;
 }
 
@@ -104,7 +133,10 @@ interface PendingSend {
 }
 
 interface InFlightFetch {
+  /** Epoch ms at which the current step (the store read, then the fetch) began. */
   startedAt: number;
+  /** Whether it is still reading the store, with no origin request made yet. */
+  readingStore: boolean;
   /** Settles once memory holds the result, or the fetch failed (never rejects). */
   loaded: Promise<void>;
   /** Settles once the result has also been written to the store (never rejects). */
@@ -123,6 +155,14 @@ export function createEdgeClient(config: EdgeConfig): EdgeClient {
   return new Client(resolveEdgeConfig(config));
 }
 
+/**
+ * A well-formed entity tag, else undefined. A stored tag can come from a custom
+ * store, and a value `fetch` refuses as a header would fail every refresh.
+ */
+function parseETag(value: unknown): string | undefined {
+  return typeof value === 'string' && /^(W\/)?"[\x21\x23-\x7e]*"$/.test(value) ? value : undefined;
+}
+
 /** Thrown inside a fetch for a 401/403, so it is warned as a key problem, not an outage. */
 class KeyRejectedError extends Error {
   constructor(readonly status: number) {
@@ -138,6 +178,8 @@ class Client implements EdgeClient {
   private inflight: InFlightFetch | undefined;
   /** Epoch ms before which no new config fetch starts (see FAILURE_BACKOFF_MS). */
   private backoffUntil = 0;
+  /** Epoch ms before which a refresh does not read the store (see STALLED_STORE_SKIP_MS). */
+  private skipStoreUntil = 0;
   private warnedNoWaitUntil = false;
   /** Epoch ms of the last events POST started (see EVENT_FLUSH_INTERVAL_MS). */
   private lastSendAttemptAt = 0;
@@ -280,12 +322,14 @@ class Client implements EdgeClient {
 
   private async resolveSnapshot(ctx: WaitUntilContext | undefined): Promise<EdgeSnapshot> {
     let copy = this.usableCopy();
+    // A load that has just read the store has no reason to read it again.
+    const checkStore = copy !== undefined;
     if (!copy) {
-      await this.promoteStoredCopy();
+      await this.promoteStoredCopy((at) => this.isUsable(at));
       copy = this.usableCopy();
     }
     if (copy) {
-      if (Date.now() - copy.fetchedAt > this.config.ttlSeconds * 1000) this.refresh(ctx);
+      if (Date.now() > copy.refreshAt) this.refresh(ctx, checkStore);
       return copy.snapshot;
     }
     return this.coldLoad(ctx);
@@ -295,11 +339,45 @@ class Client implements EdgeClient {
   private usableCopy(): MemoryCopy | undefined {
     const copy = this.memory;
     if (!copy) return undefined;
-    return Date.now() - copy.fetchedAt <= this.config.maxStaleSeconds * 1000 ? copy : undefined;
+    return this.isUsable(copy.fetchedAt) ? copy : undefined;
   }
 
-  /** Read the store and, when it holds a servable copy newer than memory, adopt it. */
-  private async promoteStoredCopy(): Promise<void> {
+  /** Throws when `body` is not a usable config. */
+  private memoryCopy(
+    body: string,
+    fetchedAt: number,
+    requestedAt: number,
+    etag: string | undefined,
+  ): MemoryCopy {
+    const snapshot = EdgeSnapshot.fromResponse(
+      JSON.parse(body) as GetFlagsResponse,
+      this.record,
+      this.log,
+    );
+    const ttlMs = this.config.ttlSeconds * 1000;
+    const refreshAt = fetchedAt + ttlMs * (1 - Math.random() * REFRESH_SPREAD);
+    return { body, fetchedAt, requestedAt, refreshAt, etag, snapshot };
+  }
+
+  private isUsable(fetchedAt: number): boolean {
+    return Date.now() - fetchedAt <= this.config.maxStaleSeconds * 1000;
+  }
+
+  /**
+   * Younger than `ttlSeconds`. A copy dated in the future is not fresh: adopted,
+   * it would hold off every refresh until the clock caught up with it.
+   */
+  private isFresh(fetchedAt: number): boolean {
+    const age = Date.now() - fetchedAt;
+    return age >= 0 && age <= this.config.ttlSeconds * 1000;
+  }
+
+  /**
+   * Read the store and, when it holds a copy newer than memory whose `fetchedAt`
+   * passes `accept`, adopt it. The copy keeps its own `fetchedAt`, so being
+   * passed between isolates never makes a config look newer than it is.
+   */
+  private async promoteStoredCopy(accept: (fetchedAt: number) => boolean): Promise<void> {
     const store = await this.store();
     if (!store) return;
     let stored;
@@ -310,19 +388,20 @@ class Client implements EdgeClient {
       return;
     }
     if (!stored) return;
-    if (Date.now() - stored.fetchedAt > this.config.maxStaleSeconds * 1000) return;
+    if (!accept(stored.fetchedAt)) return;
     // A concurrent fetch may have filled memory while the store was being read.
     if (this.memory && this.memory.fetchedAt >= stored.fetchedAt) return;
     try {
-      const snapshot = EdgeSnapshot.fromResponse(stored.data, this.record, this.log);
-      this.memory = { data: stored.data, fetchedAt: stored.fetchedAt, snapshot };
+      const { data, fetchedAt, etag } = stored;
+      this.memory = this.memoryCopy(JSON.stringify(data), fetchedAt, fetchedAt, parseETag(etag));
     } catch (err) {
       this.log.warn(`${PREFIX} ignoring unusable stored config:`, err);
     }
   }
 
   private async coldLoad(ctx: WaitUntilContext | undefined): Promise<EdgeSnapshot> {
-    const fetching = this.refresh(ctx);
+    // The store was read on the way here and had nothing usable.
+    const fetching = this.refresh(ctx, false);
     // Backing off: whether or not a fetch is still in flight, don't make the
     // request wait on an origin that just failed.
     if (!fetching || this.inBackoff()) return this.usableCopy()?.snapshot ?? this.emptySnapshot;
@@ -357,46 +436,60 @@ class Client implements EdgeClient {
 
   /**
    * Join the config fetch in flight, or start one unless backing off, and hand
-   * it to `ctx`. Undefined when there is no fetch to wait on.
+   * it to `ctx`. Undefined when there is no fetch to wait on. With `checkStore`
+   * the store is read first, and a fresh copy there replaces the origin fetch.
    */
-  private refresh(ctx: WaitUntilContext | undefined): InFlightFetch | undefined {
+  private refresh(ctx: WaitUntilContext | undefined, checkStore: boolean): InFlightFetch | undefined {
     const now = Date.now();
     let fetching = this.inflight;
     if (fetching && now - fetching.startedAt > STALLED_FETCH_MS) {
-      // Abandoned, and counted as a failed fetch: warned once, here, and backed off.
+      // Abandoned, and warned once, here. A stalled fetch counts as a failed one
+      // and backs off. A stalled store read says nothing about the origin, so
+      // this load goes on to ask it.
+      const step = fetching.readingStore ? 'config store read' : 'GET /v1/sdk/flags';
+      if (fetching.readingStore) this.skipStoreUntil = now + STALLED_STORE_SKIP_MS;
+      else this.backOff();
       this.inflight = fetching = undefined;
       this.log.warn(
         `${PREFIX} config refresh failed:`,
-        new Error(`GET /v1/sdk/flags did not settle within ${STALLED_FETCH_MS}ms; abandoned`),
+        new Error(`${step} did not settle within ${STALLED_FETCH_MS}ms; abandoned`),
       );
-      this.backOff();
     }
     if (!fetching) {
       if (this.inBackoff()) return undefined;
-      fetching = this.startFetch(now);
+      fetching = this.startFetch(now, checkStore && now >= this.skipStoreUntil);
       this.inflight = fetching;
     }
     if (ctx) this.handOff(ctx, fetching.settled);
     return fetching;
   }
 
-  private startFetch(startedAt: number): InFlightFetch {
+  private startFetch(startedAt: number, checkStore: boolean): InFlightFetch {
     let persisted: Promise<void> = Promise.resolve();
     const entry: InFlightFetch = {
       startedAt,
+      readingStore: checkStore,
       loaded: Promise.resolve(),
       settled: Promise.resolve(),
       timeoutWarned: false,
     };
     entry.loaded = (async () => {
       try {
-        const data = await this.fetchConfig();
-        const snapshot = EdgeSnapshot.fromResponse(data, this.record, this.log);
-        const copy: MemoryCopy = { data, fetchedAt: Date.now(), snapshot };
+        if (checkStore) {
+          // Another isolate here may have refreshed already (#7251).
+          const held = this.memory;
+          await this.promoteStoredCopy((at) => this.isFresh(at));
+          // Abandoned while the store was being read: a later load owns the refresh.
+          if (this.inflight !== entry) return;
+          if (this.memory !== held) return;
+          entry.readingStore = false;
+          entry.startedAt = Date.now();
+        }
+        const copy = await this.fetchConfig(this.memory);
         this.backoffUntil = 0;
         // A fetch abandoned as stalled can still finish late; never let it
-        // overwrite a copy obtained after it started.
-        if (this.memory && this.memory.fetchedAt > startedAt) return;
+        // overwrite a copy requested after it was.
+        if (this.memory && this.memory.requestedAt > copy.requestedAt) return;
         this.memory = copy;
         persisted = this.persist(copy);
       } catch (err) {
@@ -419,12 +512,24 @@ class Client implements EdgeClient {
     return entry;
   }
 
-  /** `GET /v1/sdk/flags`. Throws for any failure, `KeyRejectedError` for 401/403. */
-  private async fetchConfig(): Promise<GetFlagsResponse> {
+  /**
+   * `GET /v1/sdk/flags`, conditional on `held` when that copy has a tag. A 304
+   * confirms `held` is current, so it is renewed as if just downloaded, even
+   * past `maxStaleSeconds`. Throws for any failure, `KeyRejectedError` for
+   * 401/403.
+   */
+  private async fetchConfig(held: MemoryCopy | undefined): Promise<MemoryCopy> {
+    const requestedAt = Date.now();
+    const headers = this.headers();
+    if (held?.etag) headers['If-None-Match'] = held.etag;
     const response = await this.fetch(`${this.config.baseUrl}/v1/sdk/flags`, {
       method: 'GET',
-      headers: this.headers(),
+      headers,
     });
+    if (response.status === 304 && held?.etag) {
+      discardBody(response);
+      return this.memoryCopy(held.body, Date.now(), requestedAt, held.etag);
+    }
     if (response.status === 401 || response.status === 403) {
       discardBody(response);
       throw new KeyRejectedError(response.status);
@@ -433,14 +538,18 @@ class Client implements EdgeClient {
       discardBody(response);
       throw new Error(`GET /v1/sdk/flags responded ${response.status}`);
     }
-    return (await response.json()) as GetFlagsResponse;
+    const etag = parseETag(response.headers.get('etag'));
+    const body = await response.text();
+    return this.memoryCopy(body, Date.now(), requestedAt, etag);
   }
 
   private async persist(copy: MemoryCopy): Promise<void> {
     const store = await this.store();
     if (!store) return;
     try {
-      await store.put({ data: copy.data, fetchedAt: copy.fetchedAt }, this.config.maxStaleSeconds);
+      const { fetchedAt, etag } = copy;
+      const data = JSON.parse(copy.body) as GetFlagsResponse;
+      await store.put(etag ? { data, fetchedAt, etag } : { data, fetchedAt }, this.config.maxStaleSeconds);
     } catch (err) {
       this.log.warn(`${PREFIX} config store write failed:`, err);
     }

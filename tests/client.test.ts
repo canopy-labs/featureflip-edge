@@ -29,6 +29,8 @@ beforeEach(() => {
   cache = new FakeCache();
   vi.stubGlobal('caches', { default: asCache(cache) });
   warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  // No early-refresh spread: a copy expires at exactly ttlSeconds.
+  vi.spyOn(Math, 'random').mockReturnValue(0);
 });
 
 afterEach(() => {
@@ -97,7 +99,8 @@ describe('createEdgeClient load path', () => {
     const ctx = new FakeCtx();
     const stale = await client.load(ctx);
     expect(stale.version).toBe(1);
-    expect(callsTo(fetch, '/v1/sdk/flags')).toHaveLength(2);
+    // The refresh reads the shared store before it calls the origin.
+    await vi.waitFor(() => expect(callsTo(fetch, '/v1/sdk/flags')).toHaveLength(2));
 
     second.resolve(jsonResponse(flagsPayload(2)));
     await settle(ctx);
@@ -491,7 +494,8 @@ describe('createEdgeClient load path', () => {
       expect(warn.mock.calls.filter((c) => String(c[0]).includes('config refresh failed'))).toHaveLength(1);
 
       vi.setSystemTime(T0 + 76_001);
-      await client.load(new FakeCtx());
+      await client.load(ctx);
+      await settle(ctx);
       expect(callsTo(fetch, '/v1/sdk/flags')).toHaveLength(3);
     });
 

@@ -7,6 +7,11 @@ export interface StoredConfig {
   data: GetFlagsResponse;
   /** Epoch milliseconds at which `data` was fetched from the evaluation API. */
   fetchedAt: number;
+  /**
+   * The API's version tag for `data`, when it sent one. Store and return it with
+   * the `data` it came with. Without it, each refresh downloads the full config.
+   */
+  etag?: string;
 }
 
 export interface ConfigStore {
@@ -17,6 +22,8 @@ export interface ConfigStore {
 }
 
 export const FETCHED_AT_HEADER = 'x-featureflip-fetched-at';
+/** Not `etag`, which the Cache API may act on itself. */
+export const ETAG_HEADER = 'x-featureflip-etag';
 
 const PREFIX = '[featureflip-edge]';
 
@@ -77,7 +84,8 @@ export function createCacheApiStore(
         }
         const data = (await res.json()) as GetFlagsResponse;
         validateSnapshot(data);
-        return { data, fetchedAt };
+        const etag = res.headers.get(ETAG_HEADER);
+        return etag === null ? { data, fetchedAt } : { data, fetchedAt, etag };
       } catch (err) {
         log.warn(`${PREFIX} ignoring unreadable cached config:`, err);
         return undefined;
@@ -93,6 +101,7 @@ export function createCacheApiStore(
               'content-type': 'application/json',
               'cache-control': `max-age=${Math.max(0, Math.floor(maxStaleSeconds))}`,
               [FETCHED_AT_HEADER]: String(config.fetchedAt),
+              ...(config.etag === undefined ? {} : { [ETAG_HEADER]: config.etag }),
             },
           }),
         );

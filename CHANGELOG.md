@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.22.0 — 2026-12-30
+
+### Changed
+
+- A background refresh now checks the shared cache first, and calls the Evaluation API only when no other isolate in the data center has stored a fresh copy. Isolates also spread their refreshes over the last 10% of `ttlSeconds` instead of all expiring together. A low `ttlSeconds` now costs fewer requests. With a custom `store`, `get` is now also called on each background refresh.
+- When the config hasn't changed, a refresh gets a short "not modified" answer instead of downloading it again. `StoredConfig` has a new optional `etag`. A custom `store` should save and return it with the rest, and one that doesn't keeps working with full downloads.
+
 ## 2.21.0 — 2026-12-29
 
 ### Changed
