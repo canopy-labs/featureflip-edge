@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.21.0 — 2026-12-29
+
+### Changed
+
+- Republished in lockstep with `@featureflip/browser` 2.21.0. This package has no source changes of its own. Recorded here because the npm release tag publishes all five JavaScript packages at a single version.
+
 ## 2.20.2 — 2026-12-22
 
 ### Changed
